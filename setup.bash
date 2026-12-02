@@ -1,6 +1,6 @@
 #!/bin/bash
 
-python3.11 -m venv venv --prompt "cweb-runs"
+python3.12 -m venv venv --prompt "cweb-runs"
 
 source venv/bin/activate
 
