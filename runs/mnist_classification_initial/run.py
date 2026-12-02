@@ -108,7 +108,7 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     data_dim = 32
     n_classes = 10
     batch_size = 256
-    epochs = 3
+    epochs = 1024
     updates_per_epoch = 256
     beta1 = 0.9
     beta2 = 0.99
