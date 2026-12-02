@@ -4,6 +4,8 @@ from jax.typing import ArrayLike
 from cweb.model import *
 from cweb.states import *
 from cweb.utils import *
+from cweb.data import *
+from cweb.optimisation import *
 from cweb.helpers import random_phases
 from cweb.sample import apply_unitary_and_measure
 
@@ -14,7 +16,10 @@ import pandas as pd
 import os
 import pathlib
 
-LABEL = 'label'
+LABEL      = 'label'
+EPOCH      = 'epoch'
+TRAIN_LOSS = 'train_loss'
+TEST_LOSS  = 'test_loss'
 
 def initialise_model(
         key : ArrayLike, 
@@ -67,7 +72,7 @@ def initialise_model(
 
     return (rc, al)
 
-def load_mnist_pca_data(is_train : bool) -> tuple[jax.Array, jax.Array]:
+def load_mnist_pca_data(is_train : bool) -> jax.Array:
     """
     Loads the MNIST PCA data (as prepared in notebook repo) from either the train or test split.
 
@@ -88,14 +93,23 @@ def load_mnist_pca_data(is_train : bool) -> tuple[jax.Array, jax.Array]:
     labels   = jnp.array(df[LABEL].to_numpy())
     pca_data = jnp.array(df.drop(columns=[LABEL]).to_numpy())
 
-    return pca_data, labels
+    labels = jnp.reshape(labels, (labels.shape[0], 1))
+
+    # Combine data (N,d+1)
+    return jnp.block([pca_data, labels])
 
 def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     m = 8
     n = 3
     data_dim = 32
     n_classes = 10
-    batch_size = 128
+    batch_size = 256
+    epochs = 3
+    updates_per_epoch = 256
+    beta1 = 0.9
+    beta2 = 0.99
+    alpha = 1e-3
+    epsilon = 1e-8
 
     # Initialise the model
     logger.log('Initialising model...')
@@ -106,6 +120,7 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
         n=n,
         data_dim=data_dim,
         n_classes=n_classes)
+    logger.log(f'Initial model: {initial_model}')
     logger.log('Done.')
 
     # Load data
@@ -113,14 +128,11 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     train_data = load_mnist_pca_data(is_train=True)
     test_data  = load_mnist_pca_data(is_train=False)
 
-    train_pca_data, _ = train_data
-    test_pca_data,  _ = test_data
+    logger.log(f'Train data shape: {train_data.shape}.')
+    logger.log(f'Test  data shape: {test_data.shape }.')
 
-    logger.log(f'Train data shape: {train_pca_data.shape}.')
-    logger.log(f'Test  data shape: {test_pca_data.shape }.')
-
-    assert train_pca_data.shape == (60_000, 32)
-    assert  test_pca_data.shape == (10_000, 32)
+    assert train_data.shape == (60_000, 33)
+    assert  test_data.shape == (10_000, 33)
     logger.log('Done.')
 
     # Photon state used
@@ -135,7 +147,7 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     @jax.jit
     def loss_fn(
             model : tuple[ReuploadingClements, AffineLayer], 
-            data : tuple[jax.Array, jax.Array]
+            data  : jax.Array
         ) -> jax.Array:
         """
         The loss function for the model parameters is calculated by first transforming the input photon state through a parameterised reuploading clements.
@@ -151,7 +163,9 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
         """
 
         rc , al = model
-        pca_data, labels = data
+
+        pca_data = data[:,0:32]
+        labels   = data[:,32  ].astype(jnp.int32)
 
         # With PCA data generate unitaries via clements scheme
         c : Clements = rc.get_clements(data=pca_data)
@@ -171,9 +185,84 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
 
         return loss
 
-    # Check the test loss
-    initial_test_loss = jax.block_until_ready(loss_fn(initial_model,  test_data))
-    logger.log(f'Initial test loss: {initial_test_loss:.3e}')
+    # Define a way to test the loss later
+    def get_test_loss(model) -> float:
+        return jax.block_until_ready(loss_fn(model,  test_data))
+
+    # Log the initial test loss 
+    logger.log(f'Initial test loss: {get_test_loss(initial_model):.3e}')
+
+    # Define the update used during training
+    key, subkey = jax.random.split(key)
+
+    @jax.jit
+    def update(carry, step):
+
+        # Get a random batch
+        batch = get_random_batch(
+            key=subkey,
+            batch_size=batch_size,
+            data=train_data
+        )
+
+        model, m1, m2 = carry
+
+        # Perform an adam optimisation step        
+        model, m1, m2, loss = adam_update(
+            model=model,
+            m1=m1,
+            m2=m2,
+            step=step,
+            loss_fn=loss_fn,
+            data=batch,
+            beta1=beta1,
+            beta2=beta2,
+            alpha=alpha,
+            epsilon=epsilon
+        )
+
+        return (model, m1, m2), loss
+
+    # Execute training
+    carry = adam_get_init(initial_model)
+
+    epoch_data = {
+        EPOCH      : [],
+        TRAIN_LOSS : [],
+        TEST_LOSS  : [],
+    }
+
+    train_losses = []
+
+    logger.log(f'Starting training for {epochs} epochs...')
+    for epoch in range(epochs):
+
+        # Run through an epoch
+        index = jnp.arange(updates_per_epoch) + epochs * updates_per_epoch
+        carry, epoch_loss = jax.block_until_ready(jax.lax.scan(update, carry, index))
+
+        model, _, _ = carry
+
+        train_loss = float(jnp.mean(train_data))
+        test_loss  = get_test_loss(model)
+
+        # Add tracked epoch data
+        epoch_data[EPOCH     ].append(epoch)
+        epoch_data[TRAIN_LOSS].append(train_loss)
+        epoch_data[TEST_LOSS ].append(test_loss)
+
+        train_losses += [x for x in epoch_loss]
+
+        logger.log(f'Epoch {epoch} finished! Train loss: {jnp.mean(epoch_loss):3.3e} Test loss: {get_test_loss(model):3.3e}')
+
+    # Log final models and losses
+    data_logger.save('final_model.pkl', model)
+    logger.log(f'Saved final model: {model}.')
+
+    data_logger.save_df('batch_data.csv', pd.DataFrame({'loss' : train_losses}))
+    data_logger.save_df('epoch_data.csv', pd.DataFrame(epoch_data))
+
+        
 
 
 
