@@ -19,7 +19,9 @@ import pathlib
 LABEL      = 'label'
 EPOCH      = 'epoch'
 TRAIN_LOSS = 'train_loss'
+TRAIN_ACC  = 'train_acc'
 TEST_LOSS  = 'test_loss'
+TEST_ACC   = 'test_acc'
 
 def initialise_model(
         key : ArrayLike, 
@@ -99,6 +101,8 @@ def load_mnist_pca_data(is_train : bool) -> jax.Array:
     return jnp.block([pca_data, labels])
 
 def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
+
+    # Initial parameters
     m = 8
     n = 3
     data_dim = 32
@@ -110,6 +114,25 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     beta2 = 0.99
     alpha = 1e-3
     epsilon = 1e-8
+
+
+    # Log the parameters
+    param_dict = dict(
+        n=n,
+        m=m,
+        data_dim=data_dim,
+        n_classes=n_classes,
+        batch_size=batch_size,
+        epochs=epochs,
+        updates_per_epoch=updates_per_epoch,
+        beta1=beta1,
+        beta2=beta2,
+        alpha=alpha,
+        epsilon=epsilon
+    )
+
+    data_logger.save('param_dict.pkl', param_dict)
+    logger.log(f'Parameters: {param_dict}')
 
     # Initialise the model
     logger.log('Initialising model...')
@@ -123,6 +146,7 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     logger.log(f'Initial model: {initial_model}')
     logger.log('Done.')
 
+
     # Load data
     logger.log('Loading MNIST PCA data...')
     train_data = load_mnist_pca_data(is_train=True)
@@ -135,6 +159,7 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     assert  test_data.shape == (10_000, 33)
     logger.log('Done.')
 
+
     # Photon state used
     photon_input_state = FixedPhotonCountMixedFockState(
         fock_states=jnp.array([[0, 1, 2]]),
@@ -143,29 +168,25 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     logger.log(f'Initial photon input state: {photon_input_state}.')
 
 
-    # Define the loss function
-    @jax.jit
-    def loss_fn(
-            model : tuple[ReuploadingClements, AffineLayer], 
-            data  : jax.Array
+    # Define how the model works
+    def execute_model(
+            model : tuple[ReuploadingClements, AffineLayer],
+            pca_data  : jax.Array
         ) -> jax.Array:
         """
-        The loss function for the model parameters is calculated by first transforming the input photon state through a parameterised reuploading clements.
+        The model parameters is executed by first transforming the input photon state through a parameterised reuploading clements.
         The output probability distribution this gives is then transformed via the affine layer and a softmax is applied to give the final q distribution.
-        The loss itself is the cross entropy of this against a perfect classifier matching a one-hot encoding.
 
         Args:
             model (tuple[ReuploadingClements, AffineLayer]) : The model as a tuple of the two parts (a reuploading clements and an affine layer).
-            data (tuple[jax.Array, jax.Array])              : The data as two matricers: data (N,32) and labels (N,1).
+            pca_data (tuple[jax.Array, jax.Array])          : The PCA data of the MNIST data (N,32)
 
         Returns:
-            jax.Array : The mean loss overa all N examples.
+            jax.Array : The predicted probability distribution (q), (N,n_classes)
+
         """
 
         rc , al = model
-
-        pca_data = data[:,0:32]
-        labels   = data[:,32  ].astype(jnp.int32)
 
         # With PCA data generate unitaries via clements scheme
         c : Clements = rc.get_clements(data=pca_data)
@@ -177,7 +198,33 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
         # Transform output_state probabilities
         q = softmax(al(output_state.probabilities))
 
-        # Callculate loss
+        return q
+
+
+    # Define the loss function
+    @jax.jit
+    def loss_fn(
+            model : tuple[ReuploadingClements, AffineLayer], 
+            data  : jax.Array
+        ) -> jax.Array:
+        """
+        The loss itself is the cross entropy of this against a perfect classifier matching a one-hot encoding.
+
+        Args:
+            model (tuple[ReuploadingClements, AffineLayer]) : The model as a tuple of the two parts (a reuploading clements and an affine layer).
+            data (tuple[jax.Array, jax.Array])              : The data as two matricers: data (N,32) and labels (N,1).
+
+        Returns:
+            jax.Array : The mean loss overa all N examples.
+        """
+
+        pca_data = data[:,0:32]
+        labels   = data[:,32  ].astype(jnp.int32)
+
+        # Execute model
+        q = execute_model(model=model, pca_data=pca_data)
+
+        # Calculate loss
         one_hot_labels = jnp.arange(n_classes)[None,:] == labels[:,None]
         p = one_hot_labels
 
@@ -185,12 +232,44 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
 
         return loss
 
-    # Define a way to test the loss later
+
+    # Deffine the accuracy
+    @jax.jit
+    def accuracy_fn(model, data):
+        """
+        The accuracy calculated by evaluating the predicted labels then comparing to the data labels.
+
+        Args:
+            model (tuple[ReuploadingClements, AffineLayer]) : The model as a tuple of the two parts (a reuploading clements and an affine layer).
+            data (tuple[jax.Array, jax.Array])              : The data as two matricers: data (N,32) and labels (N,1).
+
+        Returns:
+            jax.Array : The accuracy of the model on the data provided.
+        """
+
+        pca_data = data[:,0:32]
+        labels   = data[:,32  ].astype(jnp.int32)
+
+        # Execute model
+        q = execute_model(model=model, pca_data=pca_data)
+        predicted_labels = jnp.argmax(q, axis=-1)
+
+        return accuracy(labels, predicted_labels)
+
+
+
+    # Define a way to test the loss and accuracy later
     def get_test_loss(model) -> float:
         return jax.block_until_ready(loss_fn(model,  test_data))
 
-    # Log the initial test loss 
+    def get_test_acc(model) -> float:
+        return jax.block_until_ready(accuracy_fn(model, test_data))
+
+
+    # Log the initial test loss and acuracy
     logger.log(f'Initial test loss: {get_test_loss(initial_model):.3e}')
+    logger.log(f'Initial test loss: {get_test_acc (initial_model):.3e}')
+
 
     # Define the update used during training
     key, subkey = jax.random.split(key)
@@ -207,6 +286,12 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
 
         model, m1, m2 = carry
 
+        # Calculate the accuracy before the model update
+        acc = accuracy_fn(
+            model=model,
+            data=batch
+        )
+
         # Perform an adam optimisation step        
         model, m1, m2, loss = adam_update(
             model=model,
@@ -221,7 +306,9 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
             epsilon=epsilon
         )
 
-        return (model, m1, m2), loss
+
+        return (model, m1, m2), (loss, acc)
+
 
     # Execute training
     carry = adam_get_init(initial_model)
@@ -229,37 +316,54 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
     epoch_data = {
         EPOCH      : [],
         TRAIN_LOSS : [],
+        TRAIN_ACC  : [],
         TEST_LOSS  : [],
+        TEST_ACC   : [],
     }
 
-    train_losses = []
+    batch_data = {
+        TRAIN_LOSS : [],
+        TRAIN_ACC  : []
+    }
 
     logger.log(f'Starting training for {epochs} epochs...')
     for epoch in range(epochs):
 
         # Run through an epoch
         index = jnp.arange(updates_per_epoch) + epochs * updates_per_epoch
-        carry, epoch_loss = jax.block_until_ready(jax.lax.scan(update, carry, index))
+        carry, (batch_loss, batch_acc) = jax.block_until_ready(jax.lax.scan(update, carry, index))
 
         model, _, _ = carry
 
-        train_loss = float(jnp.mean(train_data))
+        train_loss = float(jnp.mean(batch_loss))
+        train_acc  = float(jnp.mean(batch_acc))
         test_loss  = get_test_loss(model)
+        test_acc   = get_test_acc(model)
 
         # Add tracked epoch data
         epoch_data[EPOCH     ].append(epoch)
         epoch_data[TRAIN_LOSS].append(train_loss)
+        epoch_data[TRAIN_ACC ].append(train_acc)
         epoch_data[TEST_LOSS ].append(test_loss)
+        epoch_data[TEST_ACC  ].append(test_acc)
 
-        train_losses += [x for x in epoch_loss]
+        batch_data[TRAIN_LOSS] += [x for x in batch_loss]
+        batch_data[TRAIN_ACC ] += [x for x in batch_acc ]
 
-        logger.log(f'Epoch {epoch} finished! Train loss: {jnp.mean(epoch_loss):3.3e} Test loss: {get_test_loss(model):3.3e}')
+        logger.log(
+            f'Epoch {epoch} finished! ' + 
+            f'Train loss: {train_loss:3.3e} ' +
+            f'Test loss: {  test_loss:3.3e} ' +
+            f'Train acc: {  train_acc:1.3f} ' +
+            f'Test acc: {    test_acc:1.3f}'
+        )
+
 
     # Log final models and losses
     data_logger.save('final_model.pkl', model)
     logger.log(f'Saved final model: {model}.')
 
-    data_logger.save_df('batch_data.csv', pd.DataFrame({'loss' : train_losses}))
+    data_logger.save_df('batch_data.csv', pd.DataFrame(batch_data))
     data_logger.save_df('epoch_data.csv', pd.DataFrame(epoch_data))
 
         
@@ -279,14 +383,22 @@ def main():
     logger = Logger(output_folder)
     logger.log('Running "MNIST classification initial"...')
 
-    # Execute the run
-    data_logger = DataLogger(output_folder)
-    execute_run(
-        key=jax.random.key(0),
-        logger=logger,
-        data_logger=data_logger)
+    for rep in range(10):
 
-    logger.log('Finishes!')
+        logger.log(f'Executing repetition {rep}...')
+
+        rep_folder = os.path.join(output_folder, f'{rep}')
+        data_logger = DataLogger(rep_folder)
+
+        # Execute the run
+        execute_run(
+            key=jax.random.key(rep),
+            logger=logger,
+            data_logger=data_logger)
+
+        logger.log(f'Finished repetition {rep}!')
+
+    logger.log('Finished!')
 
 if __name__ == '__main__':
     main()
