@@ -12,6 +12,7 @@
 #SBATCH --partition=compute
 
 module --force purge
+module load languages/python/3.14
 
 export CACHE_BASE="$HOME/work/CACHE"
 export JOB_CACHE_DIR="${CACHE_BASE}/${SLURM_JOB_NAME}-${SLURM_JOB_ID}"
