@@ -1,6 +1,9 @@
 #!/bin/bash
 
-python3.12 -m venv venv --prompt "cweb-runs"
+module --force purge
+module load languages/python/3.14
+
+python3.14 -m venv venv --prompt "cweb-runs"
 
 source venv/bin/activate
 
