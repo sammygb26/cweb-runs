@@ -179,7 +179,7 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
 
         Args:
             model (tuple[ReuploadingClements, AffineLayer]) : The model as a tuple of the two parts (a reuploading clements and an affine layer).
-            pca_data (tuple[jax.Array, jax.Array])          : The PCA data of the MNIST data (N,32)
+            pca_data (tuple[jax.Array, jax.Array])          : The PCA data of the MNIST data (N,32), this in in the range [0, 1].
 
         Returns:
             jax.Array : The predicted probability distribution (q), (N,n_classes)
@@ -187,6 +187,9 @@ def execute_run(key : ArrayLike, logger : Logger, data_logger : DataLogger):
         """
 
         rc , al = model
+
+        # Update PCA data to be in the range [0,2pi]
+        pca_data = pca_data * 2 * jnp.pi
 
         # With PCA data generate unitaries via clements scheme
         c : Clements = rc.get_clements(data=pca_data)
