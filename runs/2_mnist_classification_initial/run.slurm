@@ -24,4 +24,4 @@ cd $HOME/cweb-runs
 
 source venv/bin/activate
 
-python -m runs.mnist_classification_initial.run
+python -m runs.2_mnist_classification_initial.run
